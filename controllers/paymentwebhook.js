@@ -51,6 +51,27 @@ const handleStripeWebhook = async (req, res) => {
             : null;
         const eventCreated = BigInt(event.created);
 
+        const isInvoicePaymentSucceeded =
+            event.type === "invoice.payment_succeeded";
+
+        const paidInvoice = isInvoicePaymentSucceeded
+            ? event.data.object
+            : null;
+
+        const paidSubscriptionRef = paidInvoice
+            ? paidInvoice.subscription ??
+            paidInvoice.parent?.subscription_details?.subscription
+            : null;
+
+        const paidSubscriptionId =
+            typeof paidSubscriptionRef === "string"
+                ? paidSubscriptionRef
+                : paidSubscriptionRef?.id;
+
+        const paidSubscription = paidSubscriptionId
+            ? await stripe.subscriptions.retrieve(paidSubscriptionId)
+            : null;
+
         //identifies what happened
         await prisma.$transaction(async (tx) => {
             const inserted = await tx.stripeWebhookEvent.createMany({
@@ -202,13 +223,106 @@ const handleStripeWebhook = async (req, res) => {
                 }
                 case "invoice.payment_failed": {
                     const invoice = event.data.object;
-                    console.error("Subscription payment failed:", {
-                        invoiceId: invoice.id,
-                        customerId: invoice.customer,
+
+                    const customerId = typeof invoice.customer === 'string' ? invoice.customer : invoice.customer?.id;
+
+                    const subscriptionRef =
+                        invoice.subscription ??
+                        invoice.parent?.subscription_details?.subscription;
+
+                    const subscriptionId = typeof subscriptionRef === "string"
+                        ? subscriptionRef
+                        : subscriptionRef?.id;
+
+                    if (!customerId || !subscriptionId) {
+                        break;
+                    }
+
+                    const user = await tx.user.findUnique({
+                        where: {
+                            stripeCustomerId: customerId,
+                        },
+                    })
+
+                    if (!user || user.stripeSubscriptionId !== subscriptionId) {
+                        break;
+                    }
+
+                    const graceperiodEnd = new Date(
+                        Date.now() + 3 * 24 * 60 * 60 * 1000
+                    )
+
+                    await tx.user.updateMany({
+                        where: {
+                            id: user.id,
+                            stripeSubscriptionId: subscriptionId,
+                            paymentGracePeriodEnd: null,
+                        },
+                        data: {
+                            paymentGracePeriodEnd: graceperiodEnd
+                        }
+                    })
+
+                    console.log("Payment failed. Grace period started:", {
+                        userId: user.id,
+                        graceperiodEnd,
                     });
+
+
 
                     break;
                 }
+
+                case "invoice.payment_succeeded": {
+
+                    if (!paidInvoice || !paidSubscription) {
+                        break;
+                    }
+
+                    const customerId =
+                        typeof paidInvoice.customer === "string"
+                            ? paidInvoice.customer
+                            : paidInvoice.customer?.id;
+
+                    const user = await tx.user.findUnique({
+                        where: {
+                            stripeCustomerId: customerId,
+                        },
+                    });
+
+                    if (!user || user.stripeSubscriptionId !== paidSubscription.id) {
+                        break;
+                    }
+
+                    if (!["active", "trialing"].includes(paidSubscription.status)) {
+                        break;
+                    }
+
+                    await tx.user.updateMany({
+                        where: {
+                            id: user.id,
+                            stripeSubscriptionId: paidSubscription.id,
+                            AND: [
+                                {
+                                    OR: [
+                                        { lastStripeEventCreated: null },
+                                        { lastStripeEventCreated: { lt: eventCreated } },
+                                    ],
+                                },
+                            ],
+                        },
+                        data: {
+                            tier: "PRO",
+                            paymentGracePeriodEnd: null,
+                            lastStripeEventCreated: eventCreated,
+                        },
+                    });
+
+                    console.log("Payment successful. PRO access restored:", user.id);
+
+                    break;
+                }
+
 
                 default:
                     break;

@@ -48,6 +48,7 @@ model User {
   stripePriceId           String?
   stripeCurrentPeriodEnd  DateTime? 
   lastStripeEventCreated  BigInt?
+  paymentGracePeriodEnd   DateTime?
 
   tasks        Task[]
   attachments  TaskAttachment[]

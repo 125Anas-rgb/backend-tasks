@@ -58,7 +58,7 @@ async function startServer() {
   try {
     await prisma.$connect();
 
-    console.log("Database connected successfully!");
+    require("./jobs/paymentGracePeriodJob");
 
     app.listen(PORT, () => {
       console.log(`Server running on ${PORT}`);
